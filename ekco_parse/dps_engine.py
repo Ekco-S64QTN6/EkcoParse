@@ -1,10 +1,9 @@
 """GamParse-style combat and DPS calculation engine."""
 
-import time
 import uuid
 from collections import deque
 from datetime import datetime
-from typing import Deque, Dict, List, Optional
+from typing import Deque, List, Optional, Set
 
 from ekco_parse.models import CombatAction, CombatantStats, Encounter, HealAction
 
@@ -22,6 +21,9 @@ class DpsEngine:
         self.encounter_timeout_sec = encounter_timeout_sec
         self.history_limit = history_limit
 
+        # Pets and players seen in the log (shared by the session), case-folded.
+        self.companions: Set[str] = set()
+
         self.active_encounter: Optional[Encounter] = None
         self.encounter_history: Deque[Encounter] = deque(maxlen=history_limit)
 
@@ -32,6 +34,13 @@ class DpsEngine:
         self.session_max_hit_actor: str = ""
         self.session_total_encounters: int = 0
         self.session_total_damage_taken: int = 0
+
+    def _on_your_side(self, name: str) -> bool:
+        name = name.casefold()
+        return (
+            name in ("you", "your pet", self.character_name.casefold())
+            or name in self.companions
+        )
 
     def process_combat_action(self, action: CombatAction) -> None:
         """Process a hit, miss, crit, or mitigation event."""
@@ -65,8 +74,16 @@ class DpsEngine:
         enc.last_action_time = now
         enc.actions.append(action)
 
-        # If encounter target is still default, refine it
-        if enc.target in ("Unknown Target", "YOU") and encounter_target not in ("Unknown Target", "YOU"):
+        # Whoever fights your side is the enemy.
+        for mine, other in ((action.actor, action.target), (action.target, action.actor)):
+            if self._on_your_side(mine) and other and not self._on_your_side(other) and other != "Non-Melee":
+                enc.enemies.add(other.casefold())
+                encounter_target = other
+
+        # The fight is named after the enemy, not after the pet it hit first.
+        if (enc.target in ("Unknown Target", "YOU") or self._on_your_side(enc.target)) and (
+            encounter_target not in ("Unknown Target", "YOU")
+        ):
             enc.target = encounter_target
 
         # Track actor (damage dealer) stats
@@ -90,6 +107,8 @@ class DpsEngine:
                     combatant.max_hit = action.damage
 
                 # Update outgoing-damage session aggregates only.
+                if enc.is_enemy(actor_name):
+                    return
                 self.session_total_damage += action.damage
                 if action.damage > self.session_max_hit:
                     self.session_max_hit = action.damage
@@ -142,8 +161,10 @@ class DpsEngine:
 
     def on_mob_death(self, mob_name: str, slayer: str = "") -> None:
         """Handle target death: finalize active encounter."""
-        if self.active_encounter:
-            # If the slain mob matches or encounter was active, conclude it
+        enc = self.active_encounter
+        if not enc or mob_name.casefold() in self.companions:
+            return  # a pet or player fell: the fight goes on
+        if not enc.enemies or enc.is_enemy(mob_name) or enc.target.casefold() == mob_name.casefold():
             self.end_active_encounter(reason="death")
 
     def check_inactivity(self) -> None:
@@ -181,8 +202,4 @@ class DpsEngine:
         target_enc = encounter or self.active_encounter
         if not target_enc:
             return []
-        return sorted(
-            target_enc.combatants.values(),
-            key=lambda c: c.damage_dealt,
-            reverse=True,
-        )
+        return target_enc.damage_dealers

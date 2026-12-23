@@ -730,8 +730,10 @@ class TestTimerEngine(unittest.TestCase):
         self.engine.process_line("a hill giant is enveloped in a funeral pyre.", t0)
         self.assertEqual(len(self.engine.get_sorted_dots()), 1)
 
-        # Wear-off message
+        # The fade text is printed to whoever burned: that would be you, not the mob.
         self.engine.process_line("The funeral pyre ends.", t0)
+        self.assertEqual(len(self.engine.get_sorted_dots()), 1)
+        self.engine.process_line("Your Funeral Pyre of Kelador spell has worn off.", t0)
         self.assertEqual(len(self.engine.get_sorted_dots()), 0)
 
     def test_mob_slain_clears_all_timers_for_that_mob(self):

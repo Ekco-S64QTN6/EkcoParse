@@ -37,13 +37,7 @@ class DpsWidget(Static):
         rows = [
             f"[{COLOR_MUTED}]{'PLAYER':<10} {'DPS':>5} {'DAMAGE':>6} {'SHARE':>5} {'ACC':>4} {'CRIT':>4} {'MAX':>4}[/]"
         ]
-        ranked = sorted(
-            encounter.combatants.values(),
-            key=lambda c: c.damage_dealt,
-            reverse=True,
-        )
-
-        for c in ranked[:4]:
+        for c in encounter.damage_dealers[:4]:
             c_name = c.name
             if len(c_name) > 10:
                 c_name = c_name[:8] + ".."

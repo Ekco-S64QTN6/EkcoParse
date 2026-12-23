@@ -17,8 +17,9 @@ RE_LOC = re.compile(
     r"^Your Location is\s+(?P<y>[-\d.]+),\s+(?P<x>[-\d.]+),\s+(?P<z>[-\d.]+)$"
 )
 
-# Zone change: You have entered Skyshrine.
-RE_ZONE = re.compile(r"^You have entered\s+(?P<zone>.+?)\.?$")
+# Zone change: You have entered Skyshrine. Not "You have entered an area where
+# levitation effects do not function." or "... an Arena (PvP) area."
+RE_ZONE = re.compile(r"^You have entered\s+(?!an area where\b|an Arena \(PvP\))(?P<zone>.+?)\.?$")
 
 # Zone check via /who: There is 1 player in Skyshrine.
 RE_WHO_ZONE = re.compile(r"^There (?:is|are) \d+ players? in (?P<zone>.+?)\.?$", re.IGNORECASE)
@@ -26,14 +27,21 @@ RE_WHO_ZONE = re.compile(r"^There (?:is|are) \d+ players? in (?P<zone>.+?)\.?$",
 # Heading check: You think you are facing North.
 RE_HEADING = re.compile(r"^You think you are facing\s+(?P<heading>[A-Za-z]+)\.?$")
 
+# Every way a player, pet or mob swings; "You bite", "a bear mauls".
+MELEE_VERBS = (
+    r"(?:slash|crush|punch|bash|gash|smash)(?:es)?"
+    r"|(?:pierce|hit|kick|bite|claw|strike|slice|backstab|maul|gore|sting|rend|slam|burn)s?"
+    r"|frenz(?:y|ies) on"
+)
+
 # Melee damage dealt on YOU (Tank mitigation)
 RE_MELEE_ON_YOU = re.compile(
-    r"^(?P<actor>[A-Za-z0-9_`'\s]+?)\s+(?P<verb>slash|slashes|crush|crushes|pierce|pierces|hit|hits|kick|kicks|punch|punches|bite|bites|claw|claws|strike|strikes|bash|bashes|gash|gashes|slice|slices)\s+YOU\s+for\s+(?P<damage>\d+)\s+points? of damage\.(?:\s+\((?P<special>critical|crippling blow)\))?$"
+    r"^(?P<actor>[A-Za-z0-9_`'\s]+?)\s+(?P<verb>" + MELEE_VERBS + r")\s+YOU\s+for\s+(?P<damage>\d+)\s+points? of damage\.(?:\s+\((?P<special>critical|crippling blow)\))?$"
 )
 
 # Melee damage dealt general: Actor verb Target for X points of damage.
 RE_MELEE_DAMAGE = re.compile(
-    r"^(?P<actor>You|Your pet|[A-Za-z0-9_`'\s]+?)\s+(?P<verb>slash|slashes|crush|crushes|pierce|pierces|hit|hits|kick|kicks|punch|punches|bite|bites|claw|claws|strike|strikes|bash|bashes|backstab|backstabs|gash|gashes|slice|slices)\s+(?P<target>.+?)\s+for\s+(?P<damage>\d+)\s+points? of damage\.(?:\s+\((?P<special>critical|crippling blow)\))?$"
+    r"^(?P<actor>You|Your pet|[A-Za-z0-9_`'\s]+?)\s+(?P<verb>" + MELEE_VERBS + r")\s+(?P<target>.+?)\s+for\s+(?P<damage>\d+)\s+points? of damage\.(?:\s+\((?P<special>critical|crippling blow)\))?$"
 )
 
 # Non-melee / spell damage: Target was hit by non-melee for X points of damage.
@@ -72,7 +80,7 @@ RE_RUNE_ON_YOU = re.compile(
 RE_LOGIN = re.compile(r"^Welcome to EverQuest!$")
 RE_LEVEL_UP = re.compile(r"^You have gained a level! Welcome to level (?P<level>\d+)!$")
 # /who row: "[60 Sorcerer] Ekco (High Elf) <Guild>"  ([ANONYMOUS] rows carry no level)
-RE_WHO_ROW = re.compile(r"^\[(?P<level>\d+) (?P<cls>[A-Za-z ]+?)\] (?P<name>[A-Za-z]+) \(")
+RE_WHO_ROW = re.compile(r"^(?: ?AFK ?| ?<LINKDEAD> ?)?\[(?P<level>\d+) (?P<cls>[A-Za-z ]+?)\] (?P<name>[A-Za-z]+) \(")
 
 # Heals
 RE_HEAL_ON_YOU = re.compile(r"^You have been healed for\s+(?P<amount>\d+)\s+points? of damage\.$")
@@ -125,7 +133,7 @@ class LogParser:
             # EQ format: Sun Oct 26 12:34:56 2026
             dt = datetime.strptime(ts_raw, "%a %b %d %H:%M:%S %Y")
         except ValueError:
-            dt = datetime.now()
+            return None  # not a timestamp after all; "now" would skew every timer
 
         log_line = LogLine(
             timestamp_raw=ts_raw,

@@ -4,6 +4,7 @@ Data sourced from https://wiki.project1999.com/Zone_Spawn_Timer
 Timers are in seconds. Each zone maps to its default NPC respawn time.
 """
 
+import re
 from typing import Dict, Optional
 
 
@@ -175,6 +176,20 @@ ZONE_ALIASES: Dict[str, str] = {
     "sol b": "Nagafen's Lair",
     "vp": "Veeshan's Peak",
 }
+
+
+def _zone_key(name: str) -> str:
+    words = re.sub(r"[^a-z0-9 ]", "", name.casefold()).split()
+    return " ".join(w.rstrip("s") for w in words if w != "the")
+
+
+def same_zone(a: str, b: str) -> bool:
+    """Whether two names mean one zone.
+
+    Zoning in and /who spell some zones differently: "You have entered The
+    Wakening Lands." but "There are 2 players in The Wakening Land."
+    """
+    return _zone_key(a) == _zone_key(b)
 
 
 def get_zone_respawn_seconds(zone_name: str) -> int:

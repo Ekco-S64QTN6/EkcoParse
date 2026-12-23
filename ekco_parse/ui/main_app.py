@@ -15,6 +15,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Container, Vertical
 from textual.widgets import Static, TabbedContent, TabPane
 
+from ekco_parse import problems
 from ekco_parse.config import Config, load_config
 from ekco_parse.dps_engine import DpsEngine
 from ekco_parse.loot_engine import LootEngine
@@ -147,6 +148,7 @@ class EkcoParseApp(App):
         self.config = config or load_config()
         self.session = LogSession(self.config)
         self._last_tick_time = time.time()
+        self._told: set = set()
 
     # Engines live in the shared LogSession (also used by the HUD); these keep
     # the dashboard's established attribute names working.
@@ -211,6 +213,10 @@ class EkcoParseApp(App):
         # session pauses buffs only while you are camped out).
         self.session.tick(dt)
         self.session.poll()
+        for problem in problems.current():
+            if problem not in self._told:
+                self._told.add(problem)
+                self.notify(problem, severity="warning")
         self._update_ui()
 
     def _process_log_line(self, line: str, update_recent: bool = True) -> None:
@@ -285,8 +291,8 @@ class EkcoParseApp(App):
                                  start_new_session=True)
             else:
                 subprocess.Popen(["bash", "-lc", cmd], start_new_session=True)
-        except Exception:
-            pass
+        except OSError as e:
+            self.notify(f"The map did not open: {e}", severity="error")
 
     def action_test_sim(self) -> None:
         now = datetime.now()

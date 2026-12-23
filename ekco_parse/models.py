@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 
 @dataclass
@@ -101,6 +101,7 @@ class Encounter:
     is_active: bool = True
     combatants: Dict[str, CombatantStats] = field(default_factory=dict)
     actions: List[CombatAction] = field(default_factory=list)
+    enemies: Set[str] = field(default_factory=set)   # names, case-folded
 
     @property
     def duration_seconds(self) -> float:
@@ -108,9 +109,22 @@ class Encounter:
         diff = (end - self.start_time).total_seconds()
         return max(1.0, diff)
 
+    def is_enemy(self, name: str) -> bool:
+        return name.casefold() in self.enemies
+
+    @property
+    def damage_dealers(self) -> List[CombatantStats]:
+        """Your side of the fight, most damage first. What the mob does to your
+        pet is not part of your DPS."""
+        return sorted(
+            (c for c in self.combatants.values() if c.damage_dealt > 0 and not self.is_enemy(c.name)),
+            key=lambda c: c.damage_dealt,
+            reverse=True,
+        )
+
     @property
     def total_damage(self) -> int:
-        return sum(c.damage_dealt for c in self.combatants.values())
+        return sum(c.damage_dealt for c in self.damage_dealers)
 
     @property
     def total_dps(self) -> float:

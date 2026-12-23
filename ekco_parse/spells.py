@@ -1,9 +1,12 @@
 """Comprehensive Project 1999 EverQuest spell database with special focus on Level 60 Necromancer."""
 
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from ekco_parse import problems
 
 
 @dataclass
@@ -764,13 +767,68 @@ KNOWN_BUFF_LANDINGS: Dict[str, SpellDef] = {
 
 
 # Recasts at least this long get their own cooldown timer (Harvest = 600 s).
+# What P99 really prints for the curated spells: (on you, on others, fade, cast
+# seconds). None keeps the curated value. Their durations stay curated.
+P99_TEXTS: Dict[str, Tuple[Optional[str], Optional[str], Optional[str], Optional[float]]] = {
+    "Scourge": ("You feel feverish.", "sweats and shivers, looking feverish.", "Your fever has broken.", 4.6),
+    "Defoliation": (None, None, None, 5.0),
+    "Fetter": (None, None, None, 1.75),
+    "Enstill": ("Your feet adhere to the ground.", "'s feet adhere to the ground.", "Your feet come free.", None),
+    "Root": ("Your feet adhere to the ground.", "'s feet adhere to the ground.", "Your feet come free.", None),
+    "Diamondskin": ("Your skin becomes like diamond.", "'s skin looks like diamond.", None, None),
+    "Manaskin": (None, "'s skin gleams with an incandescent glow.", None, None),
+    "JourneymanBoots": (None, "begins to walk faster.", None, None),
+    "Aegolism": (None, "'s eye gleams with the power of Aegolism.", None, 14.0),
+    "Blessing of Aegolism": ("You are filled with the power of Aegolism.",
+                             "'s eye gleams with the power of Aegolism.", "Your aegolism fades.", 24.0),
+    "Heroic Bond": ("You feel heroic.", "'s eyes gleam with heroic resolution.", "Your heroism fades.", 3.5),
+    "Symbol of Naltron": ("A mystic symbol flashes before your eyes.",
+                          "is cloaked in a shimmer of glowing symbols.", "The mystic symbol fades.", 5.0),
+    "Focus of Spirit": (None, "looks focused.", None, 13.0),
+    "Clarity II": ("A soft breeze slips through your mind.", "looks very tranquil.",
+                   "The soft breeze fades.", None),
+    "Clarity": ("A cool breeze slips through your mind.", "looks tranquil.", "The cool breeze fades.", 3.1),
+    "Koadic's Endless Intellect": ("Your mind expands beyond the bounds of space and time.",
+                                   "'s mind expands beyond the bounds of space and time..",
+                                   "Your mind returns to normal.", None),
+    "Celerity": ("You feel much faster.", "feels much faster.", "Your speed returns to normal.", 8.0),
+    "Regrowth": ("You begin to regenerate.", "begins to regenerate.", "You have stopped regenerating.", 6.0),
+    "Spirit of Wolf": ("You feel the spirit of wolf enter you.", "is surrounded by a brief lupine aura.",
+                       "The spirit of wolf leaves you.", None),
+    "Skin like Nature": ("Your skin shimmers with divine power.", "'s skin shimmers with divine power.",
+                         None, 6.0),
+    "Levitate": ("Your feet leave the ground.", "'s feet leave the ground.",
+                 "You can no longer levitate.", None),
+    "Invisibility": ("You vanish.", "fades away.", "You appear.", 5.0),
+    "See Invisible": ("Your eyes tingle.", None, "Your eyes stop tingling.", 2.0),
+}
+for _defs in (NECRO_SPELLS, KNOWN_BUFF_LANDINGS):
+    for _key, _sdef in list(_defs.items()):
+        if _sdef.name in P99_TEXTS:
+            _you, _other, _fade, _cast = P99_TEXTS[_sdef.name]
+            _defs[_key] = replace(
+                _sdef,
+                cast_on_you=_you or _sdef.cast_on_you,
+                cast_on_other=_other or _sdef.cast_on_other,
+                wear_off=_fade or _sdef.wear_off,
+                cast_time_sec=_sdef.cast_time_sec if _cast is None else _cast,
+            )
+
+# Spell effects (spells_us.txt) that P99 announces by kind when they end:
+# "Your fear spell has worn off.", whatever the spell was called.
+FADES_AS = {22: "charm", 23: "fear"}
+EQ_DIR = os.environ.get("EKCO_EQ_DIR") or str(Path.home() / "Games" / "Project1999")
+
 RECAST_TIMER_MIN_SEC = 60.0
 
 
 class SpellDatabase:
     """Universal Project 1999 spell catalog, reading spells_us.txt with full fallback."""
 
-    def __init__(self, eq_dir: Optional[str] = "/home/ekco/Games/Project1999"):
+    def __init__(self, eq_dir: Optional[str] = EQ_DIR):
+        # False until spells_us.txt has been read: only the curated spells work.
+        self.loaded = False
+        self._fades_as: Dict[str, str] = {}
         # The lookup API case-folds names. Store curated P99 entries under the same
         # normalized keys so local spells_us.txt data cannot replace these durations.
         self.spells_by_name: Dict[str, SpellDef] = {
@@ -796,11 +854,19 @@ class SpellDatabase:
 
         for sdef in KNOWN_BUFF_LANDINGS.values():
             self.spells_by_name[sdef.name.lower()] = sdef
+            if sdef.cast_on_you:
+                self.spells_by_on_you.setdefault(sdef.cast_on_you.lower(), sdef)
             if sdef.wear_off:
                 self.spells_by_wear_off[sdef.wear_off.lower()] = sdef.name
 
         if eq_dir:
+            self.load(eq_dir)
+
+    def load(self, eq_dir: str) -> bool:
+        """Read spells_us.txt from the game folder, once."""
+        if not self.loaded:
             self._load_spells_us(eq_dir)
+        return self.loaded
 
     def _load_spells_us(self, eq_dir: str) -> None:
         """Parse spells_us.txt using verified EQEmu field layout (spdat.h).
@@ -829,6 +895,10 @@ class SpellDatabase:
                     on_you = parts[6].strip()
                     on_other = parts[7].strip()
                     wear_off = parts[8].strip()
+
+                    for effect in parts[86:98]:
+                        if effect.isdigit() and int(effect) in FADES_AS:
+                            self._fades_as[name.casefold()] = FADES_AS[int(effect)]
 
                     # ── Read beneficial flag from field 83 ──
                     try:
@@ -969,8 +1039,16 @@ class SpellDatabase:
                         self.spells_by_on_other[on_other.lower()] = sdef
                     if wear_off and wear_off.lower() not in self.spells_by_wear_off:
                         self.spells_by_wear_off[wear_off.lower()] = name
-        except Exception as e:
-            pass
+            self.loaded = True
+        except OSError as e:
+            problems.report("Spell list (spells_us.txt)", e)
+
+    def fades_as(self, name: str) -> Optional[str]:
+        """The kind a spell is announced by when it ends ("fear"), if any."""
+        name = name.strip().casefold()
+        if name in self._fades_as:
+            return self._fades_as[name]
+        return "fear" if re.search(r"\b(?:fear|terror|panic)\b", name) else None
 
     def lookup_by_name(self, name: str) -> Optional[SpellDef]:
         return self.spells_by_name.get(name.strip().lower())
@@ -999,16 +1077,16 @@ class SpellDatabase:
         if len(candidates) > 1:
             definitions = list(candidates.values())
             first = definitions[0]
-            # Arch Lich and Demi Lich have the same landing line but identical
-            # personal-buff timing/slot behavior. Preserve this safe fallback;
-            # do not apply it to hostile effects such as fear or darkness spells.
+            # Arch Lich and Demi Lich share a landing line, and so do Spirit of
+            # Wolf and Pack Spirit. They fill one slot and fade alike, so either
+            # name will do: take the shortest, to warn in time. Not for hostile
+            # effects such as fear or darkness spells.
             equivalent_personal_buff = (
                 first.category in ("buff", "cooldown", "util")
                 and bool(first.buff_slot)
                 and all(
                     definition.category == first.category
                     and definition.buff_slot == first.buff_slot
-                    and definition.duration_seconds == first.duration_seconds
                     and (definition.wear_off or "").casefold()
                     == (first.wear_off or "").casefold()
                     for definition in definitions
@@ -1016,6 +1094,9 @@ class SpellDatabase:
             )
             if not equivalent_personal_buff:
                 return None
+            shortest = min(d.duration_seconds for d in definitions)
+            if best[0][1].duration_seconds > shortest:
+                return best[0][0], next(d for d in definitions if d.duration_seconds == shortest)
         return best[0]
 
     def landing_candidates_on_other(self, message: str) -> List[SpellDef]:

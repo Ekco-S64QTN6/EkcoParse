@@ -13,11 +13,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from ekco_parse import problems
 from ekco_parse.config import Config, active_log_switch, character_from_log, initial_log
 from ekco_parse.dps_engine import DpsEngine
 from ekco_parse.loot_engine import LootEngine
 from ekco_parse.models import CombatAction, HealAction, LootRecord
 from ekco_parse.parser import LogParser
+from ekco_parse.spawn_timers import same_zone
+from ekco_parse.spells import SPELL_DB
 from ekco_parse.tailer import LogTailer
 from ekco_parse.timer_engine import TimerEngine
 
@@ -30,6 +33,28 @@ MIN_OFFLINE_GAP_SEC = 20.0
 FOLLOW_CHECK_SEC = 5.0
 RE_CAMP_START = re.compile(r"^It will take you about (?P<sec>\d+) seconds to prepare your camp\.$")
 RE_CAMP_ABORT = re.compile(r"^You abandon your preparations to camp\.$")
+# After a quiet spell this long at startup, assume you were not playing.
+MAX_QUIET_SEC = 1800.0
+# Only a pet calls anybody Master. Players are known by the channels mobs never use.
+RE_PET_SPEAKS = re.compile(
+    r"^(?P<name>[A-Z][\w`']*(?: [\w`']+){0,3}) (?:says|tells you),? '.*\b(?:Master|oh great one)\b[.!]*'$",
+    re.IGNORECASE,
+)
+RE_PLAYER_SPEAKS = re.compile(
+    r"^(?P<name>[A-Z][a-z]+) (?:tells the (?:group|guild|raid)|says out of character|auctions),? '"
+)
+RE_WHO_NAME = re.compile(r"^(?: ?AFK ?| ?<LINKDEAD> ?)?\[(?:\d+ [A-Za-z ]+|ANONYMOUS)\] (?P<name>[A-Z][a-z]+)\b")
+
+
+def _write_state(path: Path, data: dict) -> None:
+    """Write a state file whole: a reader never sees half of it."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError as e:
+        problems.report(f"Saving {path.name}", e)
 
 
 class LogSession:
@@ -41,6 +66,10 @@ class LogSession:
             history_limit=config.history_limit,
         )
         self.timer_engine = TimerEngine(triggers_config=config.triggers)
+        self.dps_engine.companions = self.timer_engine.companions
+        # The game folder holds the spell list, beside the Logs folder.
+        if not SPELL_DB.loaded:
+            SPELL_DB.load(str(Path(config.log_dir).parent))
         self.loot_engine = LootEngine(history_limit=100)
         self.parser = LogParser(character_name=config.character_name)
         self.tailer: Optional[LogTailer] = None
@@ -51,6 +80,7 @@ class LogSession:
         self.log_path: Optional[Path] = None
         self._last_log_timestamp: Optional[datetime] = None
         self._last_follow_check = 0.0
+        self._catchup_until: Optional[int] = None
         # Live camp detection: buffs freeze in EQ while you are logged out.
         self._camp_deadline: Optional[float] = None
         self.offline = False
@@ -83,11 +113,7 @@ class LogSession:
 
     @staticmethod
     def _save_debuff_durations(learned: dict) -> None:
-        try:
-            DEBUFF_STATE.parent.mkdir(parents=True, exist_ok=True)
-            DEBUFF_STATE.write_text(json.dumps(learned, indent=1, sort_keys=True))
-        except OSError:
-            pass
+        _write_state(DEBUFF_STATE, learned)
 
     def _remember_level(self, name: str, level: int) -> None:
         if self.config.character_level:
@@ -96,11 +122,7 @@ class LogSession:
         levels = self._load_levels()
         if levels.get(name) != level:
             levels[name] = level
-            try:
-                LEVEL_STATE.parent.mkdir(parents=True, exist_ok=True)
-                LEVEL_STATE.write_text(json.dumps(levels, indent=1, sort_keys=True))
-            except OSError:
-                pass
+            _write_state(LEVEL_STATE, levels)
 
     # ── lifecycle ────────────────────────────────────────────────────────
     def start(self, path: Optional[Path] = None, catchup=None) -> None:
@@ -113,11 +135,16 @@ class LogSession:
         name = character_from_log(path)
         self._set_character(name or self.config.character_name)
         self._catchup = catchup or self.catchup_from_log
-        self._catchup(path)
+        if self.tailer:
+            self.tailer.close()
         self.tailer = LogTailer(
             filepath=path, start_at_end=True, poll_interval_sec=self.config.poll_interval_sec
         )
+        # Tail first, then catch up to that point: the replay takes a moment, and
+        # what the game writes meanwhile is read by the first poll.
         self.is_tailing = self.tailer.open()
+        self._catchup_until = self.tailer.position
+        self._catchup(path)
 
     def _initial_log(self) -> Path:
         """The configured character's log, or a newer one if you last played someone else."""
@@ -146,24 +173,36 @@ class LogSession:
         if not target_log.exists():
             return
         try:
-            with open(target_log, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(0, 2)
-                size = f.tell()
+            with open(target_log, "rb") as f:
+                size = f.seek(0, 2)
+                if self._catchup_until is not None:
+                    size = min(size, self._catchup_until)
                 # Last 400KB (~6,000 lines, several hours of play)
-                f.seek(max(0, size - 400000), 0)
-                lines = f.readlines()
-            for line in lines:
-                self.process_line(line, update_recent=False)
-            # Remaining time = duration minus in-game time since landing. The
-            # reference is the last log line (buffs freeze while camped), and
-            # on_login() already moved created_at forward across camp gaps.
-            ref_time = self._last_log_timestamp or datetime.now()
-            for tid, t in list(self.timer_engine.active_timers.items()):
-                t.remaining_seconds = t.total_seconds - (ref_time - t.created_at).total_seconds()
-                if t.remaining_seconds <= 0:
-                    del self.timer_engine.active_timers[tid]
-        except Exception:
-            pass
+                begin = f.seek(max(0, size - 400000))
+                lines = f.read(size - begin).decode("utf-8", errors="replace").splitlines()
+        except OSError as e:
+            problems.report("Reading the log", e)
+            return
+        camping = False
+        for line in lines:
+            self._process_safely(line, update_recent=False)
+            if "prepar" in line and "camp" in line:
+                camping = "abandon" not in line
+            elif "Welcome to EverQuest!" in line:
+                camping = False
+        # Remaining time = duration minus in-game time since landing. Standing
+        # still writes no lines, so that runs to now; while you are camped out it
+        # stops at the last line (on_login() moved created_at across earlier
+        # camps). A mob respawns either way.
+        now = datetime.now()
+        last = self._last_log_timestamp or now
+        playing = not camping and 0 <= (now - last).total_seconds() <= MAX_QUIET_SEC
+        for tid, t in list(self.timer_engine.active_timers.items()):
+            ref = now if playing or t.category == "respawn" else last
+            t.remaining_seconds = t.total_seconds - (ref - t.created_at).total_seconds()
+            if t.remaining_seconds <= 0:
+                del self.timer_engine.active_timers[tid]
+        self.offline = camping
 
     def tick(self, elapsed_seconds: float) -> None:
         """Advance timers by wall-clock time, pausing buffs while camped."""
@@ -182,8 +221,15 @@ class LogSession:
             return 0
         lines = self.tailer.read_available_lines()
         for line in lines:
-            self.process_line(line, update_recent=True)
+            self._process_safely(line, update_recent=True)
         return len(lines)
+
+    def _process_safely(self, line: str, update_recent: bool) -> None:
+        """One line that trips a bug must not take the lines after it along."""
+        try:
+            self.process_line(line, update_recent=update_recent)
+        except Exception as e:
+            problems.report("A log line was skipped", e)
 
     # ── routing ──────────────────────────────────────────────────────────
     def process_line(self, line: str, update_recent: bool = True) -> None:
@@ -194,6 +240,12 @@ class LogSession:
         ts = log_line.timestamp
         previous_ts = self._last_log_timestamp
         self._last_log_timestamp = ts
+
+        for pattern in (RE_PET_SPEAKS, RE_PLAYER_SPEAKS, RE_WHO_NAME):
+            m = pattern.match(log_line.message)
+            if m:
+                self.timer_engine.add_companion(m.group("name"))
+                break
 
         self.timer_engine.process_line(log_line.message, ts)
 
@@ -249,7 +301,7 @@ class LogSession:
                 self.loot_engine.record_coin_loot(event.get("money", ""), ts)
         elif etype == "zone_change":
             new_zone = event.get("zone") or self.active_zone
-            moved = new_zone.casefold() != self.active_zone.casefold()
+            moved = not same_zone(new_zone, self.active_zone)
             # "You have entered" is a real zone-in. A /who naming a different zone
             # means a zone-in was missed, unless the old zone was only the config
             # default guess at startup.
@@ -258,7 +310,8 @@ class LogSession:
             else:
                 # Same zone (or first sighting): still drop leftovers from others.
                 te.drop_other_zone_respawns(new_zone)
-            self.active_zone = new_zone
+            if moved or not self._zone_known:
+                self.active_zone = new_zone
             self._zone_known = True
         elif etype == "login":
             gap = (ts - previous_ts).total_seconds() if previous_ts else 0.0

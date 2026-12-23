@@ -3,8 +3,10 @@
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import yaml
+
+from ekco_parse import problems
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -38,6 +40,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_breadcrumbs": 60,
         "grid_width": 58,
         "grid_height": 24,
+    },
+    "hud": {
+        "width": 300,
+        "row_height": 22,
+        "max_rows": 14,
+        "background_opacity": 0.55,
+        "font_family": "Maple Mono NF",
+        "font_size": 10,
+        "show_dps": True,
+        "dps_rows": 4,
+        "show_respawns": True,
+        "hide_when_game_closed": True,
+        "frameless": True,
+        "always_on_top": True,
+        "click_through": True,
+        "effects": True,
+        "effects_density": 1.0,
+        "effects_fps": 30,
     },
     "triggers": [],
 }
@@ -189,7 +209,7 @@ def active_log_switch(config: Config, current: Optional[Path]) -> Optional[Path]
     return latest
 
 
-def load_config(path: Optional[str or Path] = None) -> Config:
+def load_config(path: Optional[Union[str, Path]] = None) -> Config:
     """Load configuration from specified path, default locations, or built-in defaults."""
     search_paths: List[Path] = []
     if path:
@@ -216,7 +236,7 @@ def load_config(path: Optional[str or Path] = None) -> Config:
                     else:
                         merged[k] = v
                 return Config(merged, config_path=p)
-            except Exception as e:
-                print(f"[Config] Warning: Failed to parse {p}: {e}. Using defaults.")
+            except (OSError, yaml.YAMLError, AttributeError, TypeError, ValueError) as e:
+                problems.report(f"{p.name} not used", " ".join(str(e).split()))
 
     return Config(DEFAULT_CONFIG)

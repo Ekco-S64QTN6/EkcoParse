@@ -5,11 +5,29 @@ import sys
 import uuid
 from collections import deque
 from datetime import datetime, timedelta
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
+from ekco_parse import problems
 from ekco_parse.models import Timer
-from ekco_parse.spawn_timers import get_zone_respawn_seconds
+from ekco_parse.spawn_timers import get_zone_respawn_seconds, same_zone
 from ekco_parse.spells import NECRO_SPELLS, SPELL_DB, SpellDef, lookup_necro_spell
+
+
+# What a cast prints when it comes to nothing.
+RE_CAST_FAILED = re.compile(
+    r"^Your spell (?:is interrupted|did not take hold|fizzles)[.!]*$"
+    r"|\bresisted\s+(?:your|the)\s+.+?\s+spell\.$",
+    re.IGNORECASE,
+)
+RE_WORN_OFF = re.compile(
+    r"^\s*Your\s+(?P<spell>.+?)\s+spell\s+has\s+worn\s+off[.!]*\s*$", re.IGNORECASE
+)
+# Somebody talking. Quoted words are not something that happened to you.
+RE_CHAT = re.compile(
+    r"^(?:You|[A-Z][\w`'-]*(?: [\w`'-]+){0,3}) "
+    r"(?:say|tell|told|shout|auction)s?\b[^']*'"
+)
+RE_PET_LEAVES = re.compile(r"^(?P<pet>[A-Z][\w`']*(?: [\w`']+){0,3}) says,? 'Sorry to have failed you")
 
 
 class CompiledTrigger:
@@ -70,6 +88,14 @@ class TimerEngine:
         self.learned_debuff_seconds: Dict[str, float] = {}
         self.on_learned_debuff: Optional[Callable[[Dict[str, float]], None]] = None
         self._self_debuff_meta: Dict[str, Tuple[str, str, float]] = {}
+        # Pets and players seen in the log. Their deaths are not a mob's: they
+        # start no respawn timer.
+        self.companions: Set[str] = set()
+        # Timers taken off the screen whose "worn off" line has not come yet. A
+        # spell can outlast its timer by a server tick or two.
+        self._awaiting_fade: Dict[str, Timer] = {}
+        # Timers a spell's fade ended, for a front end to show: (timer, reason).
+        self.ended: Deque[Tuple[Timer, str]] = deque(maxlen=30)
 
         if triggers_config:
             self.load_triggers(triggers_config)
@@ -90,8 +116,8 @@ class TimerEngine:
                     wear_off_pattern=c.get("wear_off_pattern"),
                 )
                 self.triggers.append(trigger)
-            except Exception as e:
-                print(f"[TimerEngine] Error compiling trigger {c.get('name')}: {e}")
+            except (KeyError, TypeError, ValueError, re.error) as e:
+                problems.report(f"Trigger '{c.get('name')}'", e)
 
     def set_current_target(self, target: str) -> None:
         """Update active combat target for DoT tracking."""
@@ -149,6 +175,11 @@ class TimerEngine:
 
         for t_id in to_delete:
             self.active_timers.pop(t_id, None)
+        for t_id in [
+            tid for tid, t in self._awaiting_fade.items()
+            if self._normalize_mob_name(t.target) == clean_mob
+        ]:
+            self._awaiting_fade.pop(t_id, None)
 
         # Do not let a pending cast land on the target after it has died.
         if clean_mob and self._normalize_mob_name(self.current_target) == clean_mob:
@@ -156,8 +187,30 @@ class TimerEngine:
             self.handle_spell_interrupt()
 
         # Add/refresh the respawn timer based on zone.
-        if mob_name.strip():
+        if mob_name.strip() and not self.is_companion(mob_name):
             self.add_respawn_timer(mob_name.strip(), zone, created_at=timestamp)
+
+    def add_companion(self, name: str) -> None:
+        """Remember a pet or player, so its death is not taken for a mob's."""
+        name = name.strip().casefold()
+        if name in self.companions:
+            return
+        self.companions.add(name)
+        # A respawn timer started before we knew who this was.
+        for tid in [t for t, tm in self.active_timers.items()
+                    if tm.category == "respawn" and tm.name.casefold() == name]:
+            self.active_timers.pop(tid, None)
+
+    def is_companion(self, name: Optional[str]) -> bool:
+        return (name or "").strip().casefold() in self.companions
+
+    def _drop_pet_buffs(self, pet: Optional[str] = None) -> None:
+        for tid in [
+            t for t, tm in self.active_timers.items()
+            if tm.category == "pet_buff"
+            and (pet is None or (tm.target or "").casefold() == pet.casefold())
+        ]:
+            self.active_timers.pop(tid, None)
 
     HOSTILE_CATEGORIES = ("dot", "snare", "root", "mez", "debuff")
 
@@ -165,8 +218,10 @@ class TimerEngine:
         """Zoning leaves every mob behind: drop DoT/CC/debuff timers on them.
 
         When the new zone is known, respawn timers from other zones go too.
-        Buffs and cooldowns carry across zones.
+        Your buffs and cooldowns carry across zones; a summoned pet does not.
         """
+        self._drop_pet_buffs()
+        self._awaiting_fade.clear()
         for tid in [t for t, tm in self.active_timers.items() if tm.category in self.HOSTILE_CATEGORIES]:
             self.active_timers.pop(tid, None)
         self.current_target = "Unknown Target"
@@ -177,10 +232,9 @@ class TimerEngine:
 
     def drop_other_zone_respawns(self, zone: str) -> None:
         """Remove respawn timers that belong to any zone other than ``zone``."""
-        here = zone.strip().casefold()
         for tid in [
             t for t, tm in self.active_timers.items()
-            if tm.category == "respawn" and (tm.target or "").strip().casefold() != here
+            if tm.category == "respawn" and not same_zone(tm.target or "", zone)
         ]:
             self.active_timers.pop(tid, None)
 
@@ -229,7 +283,7 @@ class TimerEngine:
         """
         to_delete = [
             tid for tid, t in self.active_timers.items()
-            if t.category in ("buff", "cooldown", "util", "self_debuff")
+            if t.category in ("buff", "cooldown", "util", "self_debuff", "pet_buff")
         ]
         for tid in to_delete:
             self.active_timers.pop(tid, None)
@@ -282,61 +336,45 @@ class TimerEngine:
 
     def process_line(self, message: str, timestamp: datetime) -> List[Timer]:
         """Evaluate raw log message against wear-offs, spell landings, and triggers."""
-        # Clear failed casts before the elapsed-cast fallback can mistake the resist
-        # message for a successful landing. This is important when replaying logs too.
-        if (
-            re.match(
-                r"^Your spell (?:is interrupted|did not take hold|fizzles)[.!]*$",
-                message,
-                re.IGNORECASE,
-            )
-            or re.search(
-                r"\bresisted\s+(?:your|the)\s+.+?\s+spell\.$",
-                message,
-                re.IGNORECASE,
-            )
-        ):
-            # Failed outcomes are not landings. Clear the pending cast before
-            # this line (or a later unrelated line) can be mistaken for success.
-            self.handle_spell_resist()
-            return []
-
         new_timers: List[Timer] = []
-        # 1. Wear-off checks
+        if RE_CAST_FAILED.search(message):
+            # Not a landing. Clear the pending cast before this line (or a later
+            # unrelated one) can be mistaken for success.
+            self.handle_spell_resist()
+        elif RE_CHAT.match(message):
+            m = RE_PET_LEAVES.match(message)
+            if m:
+                self._drop_pet_buffs(m.group("pet"))
+        else:
+            self._process_fades(message, timestamp)
+            self._process_landing(message, timestamp, new_timers)
+            self._process_recast(message, timestamp, new_timers)
+        # Configured triggers see every line, chat and failed casts included.
+        self._process_triggers(message, timestamp, new_timers)
+        return new_timers
+
+    def _process_fades(self, message: str, timestamp: datetime) -> None:
+        """Remove the timers whose spell this line says has ended."""
         to_remove = []
         for timer_id, timer in self.active_timers.items():
             if timer.wear_off_pattern:
-                try:
-                    if re.search(timer.wear_off_pattern, message, re.IGNORECASE):
-                        to_remove.append(timer_id)
-                except Exception:
-                    pass
+                if re.search(timer.wear_off_pattern, message, re.IGNORECASE):
+                    to_remove.append(timer_id)
 
-        # Generic EverQuest early-break / wear-off pattern. Accept a missing or
+        # Early break / wear-off of a spell you cast. Accept a missing or
         # repeated trailing punctuation because log formats can vary.
-        m_worn = re.match(
-            r"^\s*Your\s+(?P<spell>.+?)\s+spell\s+has\s+worn\s+off[.!]*\s*$",
-            message,
-            re.IGNORECASE,
-        )
+        m_worn = RE_WORN_OFF.match(message)
         if m_worn:
-            sname = " ".join(m_worn.group("spell").split()).casefold().rstrip(".!?")
-            matching_names = {sname}
-            # If the spell DB knows this name, also match its canonical spelling.
-            # Timer rows may have been created from curated data or spells_us.txt.
-            sdef_worn = SPELL_DB.lookup_by_name(sname)
-            if sdef_worn:
-                matching_names.add(" ".join(sdef_worn.name.split()).casefold())
-            to_remove.extend(
-                tid
-                for tid, timer in self.active_timers.items()
-                if " ".join(timer.name.split()).casefold().rstrip(".!?") in matching_names
-            )
+            to_remove.extend(self._worn_off(m_worn.group("spell")))
 
-        # Check SPELL_DB wear off dictionary
+        # The fade text of a spell is printed to whoever was under it, so it is
+        # about you and never about a mob you cast the same spell on.
         wear_spell = SPELL_DB.lookup_wear_off(message)
         if wear_spell:
-            to_remove.extend([tid for tid, t in self.active_timers.items() if t.name.lower() == wear_spell.lower()])
+            to_remove.extend([
+                tid for tid, t in self.active_timers.items()
+                if t.name.lower() == wear_spell.lower() and t.category not in self.HOSTILE_CATEGORIES
+            ])
 
         # Check slot-based wear-offs
         msg_low = message.lower()
@@ -370,7 +408,39 @@ class TimerEngine:
                 self._learn_self_debuff(t_id, timestamp)
             self.cancel_timer(t_id, reason="wore_off")
 
-        # 2. Universal Spell Landing Detection (Self buffs, Raid buffs, DoTs)
+    def _worn_off(self, spell: str) -> List[str]:
+        """Timers ended by "Your <spell> spell has worn off."
+
+        The line never says whose spell ended. With the same spell on several
+        mobs it is the one nearest its end, which may already be off the screen.
+        """
+        name = " ".join(spell.split()).casefold().rstrip(".!?")
+        names = {name}
+        # Timer rows may come from curated data or spells_us.txt.
+        sdef = SPELL_DB.lookup_by_name(name)
+        if sdef:
+            names.add(" ".join(sdef.name.split()).casefold())
+
+        def ended(t: Timer) -> bool:
+            # Fears and charms are announced by kind: "Your fear spell has worn off."
+            return (
+                " ".join(t.name.split()).casefold().rstrip(".!?") in names
+                or (t.category in self.HOSTILE_CATEGORIES and SPELL_DB.fades_as(t.name) == name)
+            )
+
+        found = [tid for tid, t in self.active_timers.items() if ended(t)]
+        on_mobs = {tid: self.active_timers[tid] for tid in found
+                   if self.active_timers[tid].category in self.HOSTILE_CATEGORIES}
+        late = {tid: t for tid, t in self._awaiting_fade.items() if ended(t)}
+        out = [tid for tid in found if tid not in on_mobs]
+        if late:
+            self._awaiting_fade.pop(min(late, key=lambda tid: late[tid].remaining_seconds))
+        elif on_mobs:
+            out.append(min(on_mobs, key=lambda tid: on_mobs[tid].remaining_seconds))
+        return out
+
+    def _process_landing(self, message: str, timestamp: datetime, new_timers: List[Timer]) -> None:
+        """Start a timer for a spell this line says has landed."""
         matched_spell = None
         target_name = self.current_target
         pending_sdef = (
@@ -498,12 +568,12 @@ class TimerEngine:
                     # the spell landed. Guessing here can consume the pending cast
                     # before its real landing line, producing both a phantom timer
                     # (often on Unknown Target) and a second, misidentified timer.
-                    # A pet buff's landing line names the pet, and a fighting pet
-                    # prints a line every second, so it waits the same way.
+                    # The same goes for a buff: the cast may still be interrupted, or
+                    # have gone to somebody else, and only its own line says so.
                     wait_for_landing = (
-                        sdef.category in offensive_categories
-                        and (bool(sdef.cast_on_other) or target_is_unknown)
-                    ) or (sdef.category == "pet_buff" and bool(sdef.cast_on_other))
+                        bool(sdef.cast_on_other or sdef.cast_on_you)
+                        or (sdef.category in offensive_categories and target_is_unknown)
+                    )
                     if wait_for_landing:
                         # Keep the cast available for a real landing message, but
                         # discard it once its normal landing window has passed.
@@ -527,8 +597,10 @@ class TimerEngine:
             if timer:
                 new_timers.append(timer)
 
-        # Cooldown for a long-recast spell we just cast, once its landing text
-        # shows up inside the spell's cast-time window.
+    def _process_recast(self, message: str, timestamp: datetime, new_timers: List[Timer]) -> None:
+        """Start the cooldown of a long-recast spell we just cast, once its
+        landing text shows up inside the spell's cast-time window."""
+        message_lower = message.casefold()
         recast_def = SPELL_DB.lookup_recast(self.last_cast_spell)
         if recast_def and self.last_cast_time:
             elapsed = (timestamp - self.last_cast_time).total_seconds()
@@ -548,16 +620,17 @@ class TimerEngine:
                 self.last_cast_spell = None
                 self.last_cast_time = None
 
-        # 3. Custom / Configured Triggers
+    def _process_triggers(self, message: str, timestamp: datetime, new_timers: List[Timer]) -> None:
+        """Start the timers of the configured triggers that match."""
         for trig in self.triggers:
             m = trig.regex.search(message)
             if m:
                 groups = m.groupdict()
                 formatted_alert = trig.alert_text
                 try:
-                    formatted_alert = trig.alert_text.format(**groups)
-                except Exception:
-                    pass
+                    formatted_alert = trig.alert_text.format(**{"name": trig.name, **groups})
+                except (KeyError, IndexError, ValueError) as e:
+                    problems.report(f"Trigger '{trig.name}' alert text", e)
 
                 t_target = groups.get("target") or groups.get("mob") or "Self"
                 timer_key = f"{trig.name}_{t_target}"
@@ -592,8 +665,6 @@ class TimerEngine:
 
                 if self.alert_callback:
                     self.alert_callback(timer)
-
-        return new_timers
 
     # Maroon bar for harmful effects on you; good buffs keep their green.
     SELF_DEBUFF_COLOR = "#B0263A"
@@ -719,7 +790,10 @@ class TimerEngine:
 
         alert_msg = f"{sdef.name} on {target}" if target != "Self" else f"{sdef.name} Active"
 
-        wear_off_pat = sdef.wear_off or f"Your {sdef.name} spell has worn off\\."
+        # On a mob, only the "worn off" line speaks for the timer (_worn_off).
+        wear_off_pat = None
+        if sdef.category not in self.HOSTILE_CATEGORIES and sdef.wear_off:
+            wear_off_pat = re.escape(sdef.wear_off.rstrip(" .!?"))
         duration = sdef.duration_at(self.caster_level)
         timer = Timer(
             id=timer_id,
@@ -737,6 +811,7 @@ class TimerEngine:
         )
 
         self.active_timers[timer_id] = timer
+        self._awaiting_fade.pop(timer_id, None)
 
         self.recent_alerts.appendleft({
             "timestamp": timestamp,
@@ -750,6 +825,9 @@ class TimerEngine:
             self.alert_callback(timer)
 
         return timer
+
+    # How long after its timer a spell can still be about to fade.
+    LATE_FADE_SEC = 12.0
 
     def tick(
         self,
@@ -775,8 +853,14 @@ class TimerEngine:
                 if timer.remaining_seconds <= -5.0 or timer.category == "self_debuff":
                     to_delete.append(timer_id)
 
+        for tid, timer in list(self._awaiting_fade.items()):
+            timer.remaining_seconds -= elapsed_seconds
+            if timer.remaining_seconds <= -self.LATE_FADE_SEC:
+                del self._awaiting_fade[tid]
         for t_id in to_delete:
-            del self.active_timers[t_id]
+            timer = self.active_timers.pop(t_id)
+            if timer.category in self.HOSTILE_CATEGORIES and timer.remaining_seconds > -self.LATE_FADE_SEC:
+                self._awaiting_fade[t_id] = timer
 
         return expired
 
@@ -811,11 +895,16 @@ class TimerEngine:
 
     def cancel_timer(self, timer_id: str, reason: str = "cancelled") -> Optional[Timer]:
         """Cancel and remove an active timer."""
-        return self.active_timers.pop(timer_id, None)
+        timer = self.active_timers.pop(timer_id, None)
+        if timer:
+            self.ended.append((timer, reason))
+        return timer
 
     def clear_all(self) -> None:
         """Clear all active timers and per-character cast/target state."""
         self.active_timers.clear()
+        self._awaiting_fade.clear()
+        self.ended.clear()
         self.current_target = "Unknown Target"
         self.handle_spell_interrupt()
         self.last_cast_spell = None

@@ -2,8 +2,10 @@
 
 import unittest
 from datetime import datetime
+from ekco_parse.config import DEFAULT_CONFIG, Config
 from ekco_parse.map_engine import MapEngine
 from ekco_parse.models import Location
+from ekco_parse.ui.map_app import EkcoMapApp
 
 
 class TestMapEngine(unittest.TestCase):
@@ -124,6 +126,20 @@ class TestMapEngine(unittest.TestCase):
         self.assertLess(time.perf_counter() - t, 0.05)
         self.assertEqual(len(rows), 22)
         self.assertIn("@", "".join(rows))
+
+
+class TestWhoOnTheMap(unittest.TestCase):
+    def test_who_in_your_own_zone_keeps_position_and_zoom(self):
+        app = EkcoMapApp(config=Config(DEFAULT_CONFIG))
+        stamp = "[Wed Dec 23 16:00:00 2026] "
+        app._process_map_log_line(stamp + "You have entered Skyshrine.")
+        app._process_map_log_line(stamp + "Your Location is 100.0, -200.0, 5.0")
+        app.zoom = 3.0
+        app._process_map_log_line(stamp + "There are 4 players in Skyshrine.")
+        self.assertIsNotNone(app.map_engine.current_location)
+        self.assertEqual(app.zoom, 3.0)
+        app._process_map_log_line(stamp + "There are 4 players in Cobalt Scar.")
+        self.assertIsNone(app.map_engine.current_location)
 
 
 class TestMapCleanup(unittest.TestCase):

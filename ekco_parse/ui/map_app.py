@@ -18,7 +18,9 @@ from rich.markup import escape
 from ekco_parse.config import Config, active_log_switch, character_from_log, initial_log, load_config
 from ekco_parse.map_engine import MapEngine
 from ekco_parse.models import Location
+from ekco_parse import problems
 from ekco_parse.parser import LogParser
+from ekco_parse.spawn_timers import same_zone
 from ekco_parse.tailer import LogTailer
 from ekco_parse.ui.theme import (
     COLOR_BG,
@@ -286,8 +288,8 @@ class EkcoMapApp(App):
                 lines = f.readlines()
             for line in lines:
                 self._process_map_log_line(line)
-        except Exception:
-            pass
+        except (OSError, ValueError) as e:
+            problems.report("Reading the log", e)
 
     def _process_map_log_line(self, line: str) -> None:
         """Apply one parsed log event. A /loc never changes the zoom: the view
@@ -302,6 +304,9 @@ class EkcoMapApp(App):
             self._dirty = True
         elif isinstance(event, dict):
             if event.get("type") == "zone_change":
+                # /who names the zone you are already in: keep the position.
+                if not event.get("entered") and same_zone(event["zone"], self.map_engine.active_zone_name):
+                    return
                 self._switch_zone(event["zone"])
                 self._dirty = True
             elif event.get("type") == "heading":

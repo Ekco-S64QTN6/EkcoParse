@@ -1,6 +1,6 @@
 # Ekco Parse Roadmap
 
-_Last reviewed: 2026-10-26. Status below reflects the repository's `main` branch at review time. Items remain open until the user-facing behavior is tested, not merely committed._
+_Last reviewed: 2026-12-23. Status below reflects the repository's `main` branch at review time. Items remain open until the user-facing behavior is tested, not merely committed._
 
 ## Product goal
 
@@ -75,7 +75,7 @@ These are product goals, not a claim that every feature of GINA or GamParse is a
 
 - [ ] Run the test suite and validate the merged transparency and zoom behavior on a real P99 session, including startup with an existing log and a zone change.
 - [ ] Add captured, anonymized real P99 log fixtures for location, zoning, spell fades, player death, coin loot, group combat, mob death, and item loot.
-- [ ] Test the full startup sequence when the log file is missing, empty, already contains old data, or rotates while the app is running.
+- [x] Test the full startup sequence when the log file is missing, empty, already contains old data, or rotates while the app is running.
 - [ ] Verify map coordinate orientation, zone aliases, and player centering against known in-game locations.
 - [ ] Make event routing explicit so every parser event is either handled by an engine or intentionally ignored; connect player death and coin-loot handling where intended.
 
@@ -83,7 +83,7 @@ These are product goals, not a claim that every feature of GINA or GamParse is a
 
 - [ ] Wire the existing **Tank Mitigation & Defense**, **Kill & Loot Ledger**, and **Respawns** widgets into the main dashboard; design a compact layout that still works in a narrow overlay.
 - [ ] Complete the combat breakdown: per-combatant damage, DPS, share, accuracy, criticals, max hit, healing, incoming DPS, avoidance, and max damage taken, with formulas documented and tested.
-- [ ] Improve encounter boundaries and attribution for pets, group members, multi-target fights, misses, heals, and mob-death messages.
+- [ ] Improve encounter boundaries and attribution for group members, multi-target fights, misses and heals. (Pets are done: what a mob does to yours is not your DPS, and its death does not end the fight.)
 - [ ] Ship useful default alert/trigger presets for high-value P99 events, and validate regexes against real logs. Preserve user override support and make sound behavior predictable.
 - [ ] Validate the spell/timer data against P99 rules and actual log wording; document coverage and known exceptions instead of implying every spell is supported.
 - [ ] Finish the loot ledger user experience: recent kills, per-mob counts, recent items and looter, coin, XP ticks, rate estimates, and a reliable session reset.
