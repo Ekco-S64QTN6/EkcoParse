@@ -159,6 +159,62 @@ class TestTimerEngine(unittest.TestCase):
         self.assertEqual(buffs[0].category, "pet_buff")
         self.assertEqual(engine.get_sorted_dots(), [])
 
+    def _cast_augmentation(self, engine, start, lines):
+        pet_buff = SpellDef(
+            name="Augmentation of Death",
+            duration_ticks=175,
+            duration_seconds=1050.0,
+            category="pet_buff",
+            dot_type=None,
+            cast_time_sec=6.5,
+            cast_on_other="'s eyes gleam with madness.",
+            buff_slot="haste",
+        )
+        with patch.dict(
+            SPELL_DB.spells_by_name,
+            {"augmentation of death": pet_buff},
+        ), patch.dict(
+            SPELL_DB.spells_by_on_other,
+            {pet_buff.cast_on_other.lower(): pet_buff},
+        ):
+            engine.handle_spell_cast_start("You", "Augmentation of Death", start)
+            for seconds, line in lines:
+                engine.process_line(line, start + timedelta(seconds=seconds))
+        return [(t.name, t.target) for t in engine.get_sorted_buffs()]
+
+    def test_rebuffing_a_fighting_pet_refreshes_its_one_timer(self):
+        t0 = datetime(2026, 12, 23, 16, 28, 5)
+        engine = TimerEngine()
+        one_row = [("Augmentation of Death", "Lenann")]
+        self.assertEqual(self._cast_augmentation(engine, t0, [
+            (6, "Lenann's eyes gleam with madness."),
+        ]), one_row)
+
+        # A swing in the second the cast ends is not the buff landing.
+        self.assertEqual(self._cast_augmentation(engine, t0 + timedelta(seconds=230), [
+            (6, "Lenann slices Taegria Fe`Dhar for 59 points of damage."),
+            (6, "Lenann's eyes gleam with madness."),
+            (7, "Lenann slices Taegria Fe`Dhar for 59 points of damage."),
+        ]), one_row)
+        self.assertEqual(engine.get_sorted_buffs()[0].remaining_seconds, 1050.0)
+
+    def test_a_new_pet_takes_over_the_old_pets_buff_timer(self):
+        t0 = datetime(2026, 12, 23, 15, 53, 14)
+        engine = TimerEngine()
+        self._cast_augmentation(engine, t0, [(6, "Jenantik's eyes gleam with madness.")])
+        self.assertEqual(self._cast_augmentation(engine, t0 + timedelta(minutes=5), [
+            (6, "Lenann's eyes gleam with madness."),
+        ]), [("Augmentation of Death", "Lenann")])
+
+    def test_a_pet_buff_that_never_lands_makes_no_timer(self):
+        t0 = datetime(2026, 12, 23, 16, 28, 5)
+        engine = TimerEngine()
+        self.assertEqual(self._cast_augmentation(engine, t0, [
+            (7, "Taunting attacker, Master."),
+            (12, "Taunting attacker, Master."),
+        ]), [])
+        self.assertIsNone(engine.pending_cast_spell)
+
     def test_jboots_known_landing_survives_local_catalog_collision(self):
         t0 = datetime(2026, 10, 26, 12, 0, 0)
         duplicate_landing = SpellDef(

@@ -498,11 +498,13 @@ class TimerEngine:
                     # the spell landed. Guessing here can consume the pending cast
                     # before its real landing line, producing both a phantom timer
                     # (often on Unknown Target) and a second, misidentified timer.
-                    wait_for_hostile_landing = (
+                    # A pet buff's landing line names the pet, and a fighting pet
+                    # prints a line every second, so it waits the same way.
+                    wait_for_landing = (
                         sdef.category in offensive_categories
                         and (bool(sdef.cast_on_other) or target_is_unknown)
-                    )
-                    if wait_for_hostile_landing:
+                    ) or (sdef.category == "pet_buff" and bool(sdef.cast_on_other))
+                    if wait_for_landing:
                         # Keep the cast available for a real landing message, but
                         # discard it once its normal landing window has passed.
                         if elapsed > (sdef.cast_time_sec + 3.0):
@@ -512,9 +514,8 @@ class TimerEngine:
                         if sdef.category in ("buff", "cooldown", "util"):
                             target_name = "Self"
                         elif sdef.category == "pet_buff":
-                            # The landing text normally identifies the pet. If no
-                            # landing line is available, don't assign its timer to
-                            # the currently selected combat target.
+                            # This spell has no landing text to name the pet. Don't
+                            # assign its timer to the selected combat target.
                             target_name = "Pet"
                         else:
                             target_name = self.current_target
@@ -688,14 +689,19 @@ class TimerEngine:
         spell_key = sdef.name.strip().casefold()
         timer_id = f"spell:{spell_key}::{target_key}"
 
+        def same_target(t: Timer) -> bool:
+            # You have one pet: its buff is one row, whatever the pet is called.
+            if sdef.category == "pet_buff":
+                return t.category == "pet_buff"
+            return " ".join((t.target or "Self").split()).casefold() == target_key
+
         # Replace the same buff slot only on the same target. A recast refreshes the
         # existing row instead of creating another row due to target-name casing.
         if sdef.buff_slot:
             to_replace = [
                 tid
                 for tid, t in self.active_timers.items()
-                if t.buff_slot == sdef.buff_slot
-                and " ".join((t.target or "Self").split()).casefold() == target_key
+                if t.buff_slot == sdef.buff_slot and same_target(t)
             ]
             for tid in to_replace:
                 self.active_timers.pop(tid, None)
@@ -705,7 +711,7 @@ class TimerEngine:
             tid
             for tid, t in self.active_timers.items()
             if t.name.strip().casefold() == spell_key
-            and " ".join((t.target or "Self").split()).casefold() == target_key
+            and same_target(t)
             and t.category == sdef.category
         ]
         for tid in duplicates:
