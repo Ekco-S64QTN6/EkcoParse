@@ -90,15 +90,18 @@ class _SubstringIndex:
     is bounded by non-word characters inside the phrase, so it must also appear
     as a whole word in any message containing the phrase. Phrases with no
     interior word are always tested. The index rebuilds when the dict changes
-    size, which keeps it correct when tests patch the dict in place.
+    size or its last phrase, so one added in place of another is seen too.
     """
 
     def __init__(self, mapping: Dict[str, object]):
         self._mapping = mapping
-        self._built_len = -1
+        self._built_for: object = None
         self._by_token: Dict[str, List[str]] = {}
         self._always: List[str] = []
         self._order: Dict[str, int] = {}
+
+    def _state(self) -> tuple:
+        return len(self._mapping), next(reversed(self._mapping), None)
 
     def _build(self) -> None:
         keys = list(self._mapping.keys())
@@ -122,10 +125,10 @@ class _SubstringIndex:
             else:
                 self._always.append(key)
         self._order = {k: i for i, k in enumerate(keys)}
-        self._built_len = len(keys)
+        self._built_for = self._state()
 
     def matches(self, msg_low: str) -> List[str]:
-        if self._built_len != len(self._mapping):
+        if self._built_for != self._state():
             self._build()
         cands = set(self._always)
         for tok in set(_TOKEN_RE.findall(msg_low)):

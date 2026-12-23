@@ -8,10 +8,20 @@ os.environ.setdefault("EKCO_PARSE_STATE_DIR", tempfile.mkdtemp(prefix="ekco-test
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from ekco_parse.config import DEFAULT_CONFIG, Config
 from ekco_parse.session import LogSession
+from ekco_parse.spells import SPELL_DB, SpellDef
 from ekco_parse.tailer import LogTailer
+
+# As in the game's spells_us.txt, for a machine without the game.
+SPELLS = [
+    SpellDef("Invoke Fear", 7, 42.0, "mez", None, 2.5, cast_on_other="looks very afraid."),
+    SpellDef("Pyrocruor", 18, 108.0, "dot", None, 4.0, cast_on_other="'s blood ignites."),
+    SpellDef("Augmentation of Death", 175, 1050.0, "pet_buff", None, 6.5,
+             cast_on_other="'s eyes gleam with madness."),
+]
 
 T0 = datetime(2026, 12, 23, 16, 0, 0)
 
@@ -28,6 +38,10 @@ def make_session(log_dir=None, **raw) -> LogSession:
 
 class LogCase(unittest.TestCase):
     def setUp(self):
+        missing = {s.name.casefold(): s for s in SPELLS if not SPELL_DB.lookup_by_name(s.name)}
+        patch = mock.patch.dict(SPELL_DB.spells_by_name, missing)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.session = make_session()
         self.engine = self.session.timer_engine
         self.now = T0
@@ -39,7 +53,6 @@ class LogCase(unittest.TestCase):
         self.session.process_line(f"[{self.now.strftime('%a %b %d %H:%M:%S %Y')}] {message}")
 
     def cast(self, spell, landing, after=0.0):
-        from ekco_parse.spells import SPELL_DB
         self.say(f"You begin casting {spell}.", after)
         self.say(landing, round(SPELL_DB.lookup_by_name(spell).cast_time_sec))
 

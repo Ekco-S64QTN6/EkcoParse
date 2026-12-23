@@ -41,6 +41,14 @@ class TestSubstringIndex(unittest.TestCase):
         d["you feel quick."] = 2
         self.assertEqual(idx.matches("you feel quick."), ["you feel quick."])
 
+    def test_rebuilds_when_a_phrase_is_swapped(self):
+        d = {"you feel armored.": 1, "you feel quick.": 2}
+        idx = _SubstringIndex(d)
+        idx.matches("you feel quick.")
+        del d["you feel quick."]
+        d["you feel slow."] = 3
+        self.assertEqual(idx.matches("you feel slow."), ["you feel slow."])
+
 
 class TestDurations(unittest.TestCase):
     def test_level_scaled_formula_uses_caster_level(self):
