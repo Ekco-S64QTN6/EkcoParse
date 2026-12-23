@@ -30,6 +30,25 @@ map:
   grid_width: 58
   grid_height: 24
 
+# Click-through HUD (./run.sh --hud)
+hud:
+  width: 300                     # window width in px
+  row_height: 22                 # px per row
+  max_rows: 14                   # cap on drawn rows; an expiring timer is never cut
+  background_opacity: 0.55       # 0.0 - 1.0
+  font_family: "Maple Mono NF"
+  font_size: 10
+  show_dps: true
+  dps_rows: 4                    # top combatants under the DPS line
+  show_respawns: true            # the 3 nearest respawns
+  hide_when_game_closed: true
+  frameless: true
+  always_on_top: true
+  click_through: true
+  effects: true                  # embers, bursts and sparks
+  effects_density: 1.0           # how many particles; 0.5 is half, 2.0 twice
+  effects_fps: 30                # 5 - 60, only while something is moving
+
 triggers:
   - name: "Mob Enraged"
     pattern: "^(?P<mob>.+?) (?:looks very angry!|has become ENRAGED\\.)"

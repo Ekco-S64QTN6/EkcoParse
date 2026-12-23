@@ -54,11 +54,11 @@ class LogSimulator:
     def generate_buff_event(self) -> str:
         """Simulate buff landing."""
         buffs = [
-            "You feel the spirit of the wolf enter you.",
-            "You feel a sudden rush of adrenaline.",
+            "You feel the spirit of wolf enter you.",
+            "You feel the skin peel from your bones.",
             "Your feet leave the ground.",
-            "Your skin sprouts sharp thorns.",
-            "You feel much faster.",
+            "You feel armored.",
+            "Your feet adhere to the ground.",  # a short one: watch it run out
         ]
         return self.format_line(random.choice(buffs))
 

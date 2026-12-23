@@ -121,9 +121,16 @@ cannot do this, which is why the terminal dashboard blocked clicks.
 - On Wayland a window cannot place itself or stay on top; use a KWin rule
   matching window class `ekco-hud` (Position: Force, Keep above: Force,
   No titlebar and frame: Force, skip taskbar/switcher).
-- Optional `hud:` section in `config.yaml`: `width`, `row_height`,
-  `font_family`, `font_size`, `background_opacity`, `max_rows`, `show_dps`,
-  `dps_rows`, `show_respawns`, `hide_when_game_closed`.
+- A timer about to run out gets a blinking box, and in its last 15 seconds
+  embers fall from it, thicker the closer it is. It bursts at zero, and also when
+  a root, fear or DoT breaks early; a spell landing throws a few sparks.
+- A yellow row at the top says when something is wrong: no log yet, a
+  `config.yaml` that could not be read, a trigger with a bad pattern.
+- Optional `hud:` section in `config.yaml` (all of it, with the defaults, is in
+  `config.example.yaml`). For the effects: `effects: false` turns them off (the
+  box still marks the row), `effects_density` sets how many particles, `effects_fps`
+  how smoothly they move. They cost nothing while no timer is close to its end.
+- `./run.sh --hud --simulate` shows it with a made-up fight, no game needed.
 - Needs `PySide6-Essentials` (in `requirements.txt`); the terminal dashboard does not.
 
 The Defense and Ledger tabs remain in the terminal dashboard (`./run.sh`).

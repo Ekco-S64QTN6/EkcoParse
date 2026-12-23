@@ -59,6 +59,7 @@ def main():
         config.log_dir = Path("/tmp")
         config.filename_pattern = "eqlog_Ekco_project1999_sim.txt"
         config.start_at_end = False
+        config.raw["hud"] = {**(config.raw.get("hud") or {}), "hide_when_game_closed": False}
 
         sim = LogSimulator(character_name=config.character_name)
         sim_thread = threading.Thread(target=sim.run_to_file, args=(sim_log, 0.8), daemon=True)
@@ -70,7 +71,7 @@ def main():
         # Imported here so the terminal dashboard does not require Qt.
         from ekco_parse.ui.hud import main as hud_main
         hud_argv = [sys.argv[0]] + (["--config", args.config] if args.config else [])
-        sys.exit(hud_main(hud_argv))
+        sys.exit(hud_main(hud_argv, config))
 
     if args.all:
         py_bin = sys.executable
