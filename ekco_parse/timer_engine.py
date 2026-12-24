@@ -190,6 +190,11 @@ class TimerEngine:
         if mob_name.strip() and not self.is_companion(mob_name):
             self.add_respawn_timer(mob_name.strip(), zone, created_at=timestamp)
 
+    def mobs_with_dots(self) -> Dict[str, str]:
+        """Mobs your DoTs are running on: normalized name -> name as logged."""
+        return {self._normalize_mob_name(t.target): t.target
+                for t in self.active_timers.values() if t.category == "dot"}
+
     def add_companion(self, name: str) -> None:
         """Remember a pet or player, so its death is not taken for a mob's."""
         name = name.strip().casefold()
@@ -756,6 +761,13 @@ class TimerEngine:
         # normalized to target="Self" by lookup_by_cast_on_you().
         if sdef.category in ("buff", "cooldown", "util") and target_key != "self":
             return None
+
+        # "Bond of Death Recourse" is what Bond of Death gives you back, for as long
+        # as it runs on the mob. The DoT's own row says it all.
+        if sdef.name.casefold().endswith(" recourse"):
+            source = SPELL_DB.lookup_by_name(sdef.name[:-len(" recourse")])
+            if source and source.category == "dot":
+                return None
 
         spell_key = sdef.name.strip().casefold()
         timer_id = f"spell:{spell_key}::{target_key}"

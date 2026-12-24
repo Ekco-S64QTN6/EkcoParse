@@ -21,6 +21,8 @@ SPELLS = [
     SpellDef("Pyrocruor", 18, 108.0, "dot", None, 4.0, cast_on_other="'s blood ignites."),
     SpellDef("Augmentation of Death", 175, 1050.0, "pet_buff", None, 6.5,
              cast_on_other="'s eyes gleam with madness."),
+    SpellDef("Bond of Death Recourse", 9, 54.0, "buff", None, 0.0,
+             cast_on_you="You feel your life force growing.", wear_off="The bond fades."),
 ]
 
 T0 = datetime(2026, 12, 23, 16, 0, 0)
@@ -87,6 +89,77 @@ class TestFades(LogCase):
         self.cast("Bond of Death", "Lararith staggers.")
         self.say("The bond fades.", after=20)
         self.assertIn(("Bond of Death", "Lararith"), self.rows("dot"))
+
+    def test_bond_of_death_is_one_row(self):
+        self.say("You begin casting Bond of Death.")
+        self.say("You feel your life force growing.", after=7)
+        self.say("Lararith staggers.")
+        self.assertEqual(self.rows(), [("Bond of Death", "Lararith")])
+
+
+class TestUnseenDeaths(LogCase):
+    """A feared mob a DoT finishes off leaves no "slain" line, only its rewards."""
+    FACTION = ("Your faction standing with ClawsofVeeshan could not possibly get any worse.",
+               "Your faction standing with Kromzek got better.")
+
+    def fight(self, mob="Lararith", after=0.0):
+        self.say(f"Lenann tells you, 'Attacking {mob} Master.'", after)
+        self.cast("Dooming Darkness", f"{mob} is engulfed in darkness.")
+        self.cast("Invoke Fear", f"{mob} looks very afraid.")
+        self.cast("Pyrocruor", f"{mob}'s blood ignites.")
+        self.say(f"Lenann slices {mob} for 60 points of damage.", after=1)
+
+    def hostile(self):
+        return sorted({t.target for t in self.engine.active_timers.values() if t.category != "respawn"})
+
+    def reward(self, after=0.0, exp="You gain experience!!"):
+        for line in (*self.FACTION, *([exp] if exp else [])):
+            self.say(line, after)
+            after = 0.0
+
+    def test_experience_without_a_slain_line_clears_the_mobs_timers(self):
+        self.fight()
+        self.reward(after=9)
+        self.assertEqual(self.hostile(), [])
+        self.assertEqual([n for n, _ in self.rows("respawn")], ["Lararith"])
+        self.assertEqual(self.session.loot_engine.mob_kills["Lararith"], 1)
+        self.assertIsNone(self.session.dps_engine.active_encounter)
+
+    def test_faction_alone_is_a_kill_too(self):
+        self.fight("a hungry cube")
+        self.reward(after=9, exp=None)
+        self.assertEqual(self.hostile(), [])
+
+    def test_a_named_death_is_counted_once_and_spares_the_other_mob(self):
+        self.fight("Jaelk")
+        self.fight("Lararith", after=5)
+        self.say("You have slain Lararith!", after=5)
+        self.reward()
+        self.assertEqual(self.hostile(), ["Jaelk"])
+        self.assertEqual(self.session.loot_engine.total_kills, 1)
+
+    def test_the_mob_damaged_last_is_the_one_that_died(self):
+        self.fight("Jaelk")
+        self.fight("Lararith", after=5)
+        self.say("Jaelk claws YOU for 52 points of damage.", after=2)
+        self.reward(after=2)
+        self.assertEqual(self.hostile(), ["Jaelk"])
+
+    def test_with_no_pet_the_only_mob_with_a_dot_died(self):
+        self.cast("Pyrocruor", "Lararith's blood ignites.")
+        self.reward(after=30)
+        self.assertEqual(self.hostile(), [])
+
+    def test_a_party_kill_elsewhere_leaves_your_mob_alone(self):
+        self.say("You slash Jaelk for 20 points of damage.")
+        self.cast("Dooming Darkness", "Jaelk is engulfed in darkness.")
+        self.say("You gain party experience!!", after=3)
+        self.assertEqual(self.hostile(), ["Jaelk"])
+
+    def test_faction_with_nobody_fought_kills_nothing(self):
+        self.reward()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.session.loot_engine.total_kills, 0)
 
 
 class TestLandings(LogCase):

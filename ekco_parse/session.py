@@ -11,7 +11,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from ekco_parse import problems
 from ekco_parse.config import Config, active_log_switch, character_from_log, initial_log
@@ -35,6 +35,8 @@ RE_CAMP_START = re.compile(r"^It will take you about (?P<sec>\d+) seconds to pre
 RE_CAMP_ABORT = re.compile(r"^You abandon your preparations to camp\.$")
 # After a quiet spell this long at startup, assume you were not playing.
 MAX_QUIET_SEC = 1800.0
+# A mob you have not damaged for this long is not the one that just died.
+HURT_MOB_SEC = 300.0
 # Only a pet calls anybody Master. Players are known by the channels mobs never use.
 RE_PET_SPEAKS = re.compile(
     r"^(?P<name>[A-Z][\w`']*(?: [\w`']+){0,3}) (?:says|tells you),? '.*\b(?:Master|oh great one)\b[.!]*'$",
@@ -80,6 +82,9 @@ class LogSession:
         self.log_path: Optional[Path] = None
         self._last_log_timestamp: Optional[datetime] = None
         self._last_follow_check = 0.0
+        # Mobs you or your pet damaged that have not died yet, the latest last.
+        self._hurt: Dict[str, Tuple[str, datetime]] = {}
+        self._last_mob_death: Optional[datetime] = None
         self._catchup_until: Optional[int] = None
         # Live camp detection: buffs freeze in EQ while you are logged out.
         self._camp_deadline: Optional[float] = None
@@ -165,6 +170,7 @@ class LogSession:
         self.dps_engine.end_active_encounter(reason="character_switch")
         self.active_zone = self.config.default_zone
         self._zone_known = False
+        self._hurt.clear()
         self.start(latest, catchup=getattr(self, "_catchup", None))
         return True
 
@@ -257,6 +263,7 @@ class LogSession:
                 self._camp_deadline = None
 
         if isinstance(event, CombatAction):
+            self._note_damage(event, ts)
             if update_recent:
                 self.dps_engine.process_combat_action(event)
             if event.actor.lower() == "you" and event.target.upper() != "YOU":
@@ -272,6 +279,47 @@ class LogSession:
         elif isinstance(event, dict):
             self._route_event(event, ts, previous_ts, update_recent)
 
+    def _note_damage(self, action: CombatAction, ts: datetime) -> None:
+        """Remember which mob you or your pet damaged last."""
+        te = self.timer_engine
+        mine = action.is_non_melee or action.actor.casefold() in ("you", self.character_name.casefold()) \
+            or te.is_companion(action.actor)
+        if action.is_miss or not mine or action.target.upper() == "YOU" or te.is_companion(action.target):
+            return
+        key = te._normalize_mob_name(action.target)
+        self._hurt.pop(key, None)
+        self._hurt[key] = (action.target, ts)
+
+    def _mob_died(self, mob: str, slayer: str, ts: datetime, update_recent: bool) -> None:
+        te = self.timer_engine
+        if not te.is_companion(mob):
+            self._last_mob_death = ts
+        self._hurt.pop(te._normalize_mob_name(mob), None)
+        if update_recent:
+            self.dps_engine.on_mob_death(mob, slayer)
+            self.loot_engine.record_kill(mob, slayer, ts)
+        te.on_mob_slain(mob, self.active_zone, timestamp=ts)
+
+    def _reward(self, ts: datetime, update_recent: bool, party: bool = False) -> None:
+        """Faction or experience with no "slain" line: a mob died out of sight.
+
+        P99 prints no slain line for a feared mob that a DoT finishes off, only what
+        you get for it. A line that names the dead mob always comes just before. The
+        mob is the last one you or your pet damaged, or with none, the only one your
+        DoTs are on (their ticks are not logged). A party's experience may be for a
+        kill elsewhere, so there the mob must have a DoT of yours running.
+        """
+        if self._last_mob_death and 0 <= (ts - self._last_mob_death).total_seconds() <= 1:
+            return
+        te = self.timer_engine
+        dots = te.mobs_with_dots()
+        hurt = [(key, mob) for key, (mob, at) in self._hurt.items()
+                if (ts - at).total_seconds() <= HURT_MOB_SEC and not te.is_companion(mob)]
+        if not hurt and len(dots) == 1:
+            hurt = list(dots.items())
+        if hurt and (not party or hurt[-1][0] in dots):
+            self._mob_died(hurt[-1][1], "You", ts, update_recent)
+
     def _route_event(self, event: dict, ts: datetime, previous_ts: Optional[datetime],
                      update_recent: bool) -> None:
         etype = event.get("type")
@@ -283,17 +331,16 @@ class LogSession:
         elif etype == "spell_resist":
             te.handle_spell_resist(event.get("spell"))
         elif etype == "death":
-            mob = event.get("mob", "")
-            slayer = event.get("slayer", "You")
-            if update_recent:
-                self.dps_engine.on_mob_death(mob, slayer)
-                self.loot_engine.record_kill(mob, slayer, ts)
-            te.on_mob_slain(mob, self.active_zone, timestamp=ts)
+            self._mob_died(event.get("mob", ""), event.get("slayer", "You"), ts, update_recent)
+        elif etype == "faction":
+            self._reward(ts, update_recent)
         elif etype == "player_death":
+            self._hurt.clear()
             if update_recent:
                 self.dps_engine.end_active_encounter(reason="player_death")
             te.on_player_death(play_sound=update_recent)
         elif etype == "experience":
+            self._reward(ts, update_recent, party=event.get("party", False))
             if update_recent:
                 self.loot_engine.record_exp(ts)
         elif etype == "coin_loot":
@@ -307,6 +354,7 @@ class LogSession:
             # default guess at startup.
             if moved and (event.get("entered") or self._zone_known):
                 te.on_zone_change(new_zone)
+                self._hurt.clear()
             else:
                 # Same zone (or first sighting): still drop leftovers from others.
                 te.drop_other_zone_respawns(new_zone)
@@ -321,6 +369,7 @@ class LogSession:
                         adjust_remaining=not (update_recent and self.offline))
             self.offline = False
             self._camp_deadline = None
+            self._hurt.clear()
             if update_recent:
                 self.dps_engine.end_active_encounter(reason="login")
         elif etype == "level":

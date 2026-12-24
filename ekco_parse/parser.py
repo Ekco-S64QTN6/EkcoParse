@@ -102,7 +102,8 @@ RE_OTHER_SLAY = re.compile(r"^(?P<mob>.+?)\s+has been slain by\s+(?P<slayer>.+?)
 RE_MOB_DIED = re.compile(r"^(?P<mob>.+?)\s+died\.$")
 RE_YOU_DIED = re.compile(r"^You have been slain by\s+(?P<killer>.+?)!$")
 RE_YOU_DIED_ALT = re.compile(r"^You died\.$")
-RE_EXP_GAIN = re.compile(r"^You gain (?:party )?experience!!$")
+RE_EXP_GAIN = re.compile(r"^You gain (?P<party>party )?experience!!$")
+RE_FACTION = re.compile(r"^Your faction standing with .+ (?:got (?:better|worse)|could not possibly get any (?:better|worse))\.$")
 RE_LOADING = re.compile(r"^LOADING, PLEASE WAIT\.\.\.$")
 
 # Loot
@@ -435,7 +436,10 @@ class LogParser:
         # 11. Experience
         m = RE_EXP_GAIN.match(msg)
         if m:
-            return {"type": "experience"}
+            return {"type": "experience", "party": bool(m.group("party"))}
+
+        if RE_FACTION.match(msg):
+            return {"type": "faction"}
 
         # 12. Loot
         m = RE_YOU_LOOT.match(msg)
